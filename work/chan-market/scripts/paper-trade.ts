@@ -7,19 +7,19 @@ import {
 } from '../lib/strategy/paper.ts';
 import { generateScalpSignals } from '../lib/strategy/scalp.ts';
 import { generateTrendSignals } from '../lib/strategy/trend.ts';
+import { fetchOkxCandles, okxSpotInstId } from '../lib/strategy/okx-data.ts';
 
 /** Paper trading runner. Virtual funds only — public market data, no
  * exchange account, no API keys, no real orders.
  *
  * Usage:
  *   node --experimental-strip-types scripts/paper-trade.ts [--dry-run] [--state PATH]
- * Defaults: BTCUSDT/ETHUSDT/SOLUSDT, trend strategy on 4h bars places
+ * Defaults: OKX public data, BTC-USDT/ETH-USDT/SOL-USDT, trend strategy on 4h bars places
  * simulated orders, scalp signals on 5m bars are only logged.
  * Run it periodically (e.g. hourly); it processes bars closed since the
  * last run and persists state to a local JSON file. */
 
 const SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'] as const;
-const API = 'https://data-api.binance.vision/api/v3/klines';
 
 interface PortfolioFile {
   version: 1;
@@ -28,17 +28,8 @@ interface PortfolioFile {
 }
 
 async function fetchKlines(symbol: string, interval: string, limit: number): Promise<Candle[]> {
-  const url = `${API}?symbol=${symbol}&interval=${interval}&limit=${limit}`;
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`Binance public klines ${symbol} ${interval}: HTTP ${response.status}`);
-  const rows = await response.json() as unknown[][];
-  const now = Date.now();
-  return rows.map(row => ({
-    time: Math.floor(Number(row[0]) / 1000),
-    open: Number(row[1]), high: Number(row[2]), low: Number(row[3]),
-    close: Number(row[4]), volume: Number(row[5]),
-    closed: Number(row[6]) < now,
-  }));
+  // OKX bar notation: 4H / 5m. Default data source is OKX public API.
+  return fetchOkxCandles(okxSpotInstId(symbol), interval === '4h' ? '4H' : interval, limit);
 }
 
 async function loadPortfolio(path: string): Promise<PortfolioFile> {

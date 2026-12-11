@@ -21,6 +21,10 @@ export interface BacktestParams {
   maxHoldingBars?: number | null;
   /** Bars per year for Sharpe annualisation. Caller must match the timeframe. Default 365. */
   periodsPerYear?: number;
+  /** Perpetual funding events (time in epoch seconds, rate as a fraction,
+   * e.g. 0.0001 = 0.01%). Longs pay when rate > 0, shorts receive; the
+   * sign flips for negative rates. Omit for spot backtests. */
+  fundingRates?: readonly { time: number; rate: number }[];
 }
 
 export type ExitReason = 'stop' | 'take-profit' | 'trailing-stop' | 'time' | 'end-of-data';
@@ -36,7 +40,9 @@ export interface BacktestTrade {
   exitPrice: number;
   quantity: number;
   fees: number;
-  /** Net PnL after entry and exit fees. */
+  /** Net funding paid over the holding period (negative = received). */
+  fundingCost: number;
+  /** Net PnL after entry/exit fees and funding. */
   pnl: number;
   exitReason: ExitReason;
 }
@@ -70,6 +76,7 @@ interface Position {
   takeProfit: number;
   atr: number;
   entryFee: number;
+  fundingCost: number;
   extreme: number;
   trailingActive: boolean;
 }
@@ -81,7 +88,8 @@ interface Position {
  * - the trailing stop only tightens using completed bars, so it can never
  *   use the current bar's extreme to exit inside the same bar;
  * - one position at a time; signals while in a position are skipped.
- * Funding, borrow, liquidation and partial fills are not modelled. */
+ * Funding is modelled when fundingRates are supplied; borrow, liquidation
+ * and partial fills are not modelled. */
 export function runBacktest(
   candles: readonly Candle[],
   signals: readonly StrategySignal[],
@@ -107,6 +115,10 @@ export function runBacktest(
   }
   assertCandles(candles);
 
+  const fundingSchedule = [...(params.fundingRates ?? [])]
+    .filter(f => Number.isFinite(f.time) && Number.isFinite(f.rate))
+    .sort((a, b) => a.time - b.time);
+  let fundingCursor = 0;
   const feeRate = feeBps / 10_000;
   const slippageRate = slippageBps / 10_000;
   const byIndex = new Map<number, StrategySignal>();
@@ -129,13 +141,13 @@ export function runBacktest(
     const sign = pos.direction === 'long' ? 1 : -1;
     const exitPrice = rawPrice * (1 - sign * slippageRate);
     const exitFee = Math.abs(pos.quantity * exitPrice) * feeRate;
-    const pnl = sign * (exitPrice - pos.entryPrice) * pos.quantity - pos.entryFee - exitFee;
+    const pnl = sign * (exitPrice - pos.entryPrice) * pos.quantity - pos.entryFee - exitFee - pos.fundingCost;
     cash += sign * (exitPrice - pos.entryPrice) * pos.quantity - exitFee;
     trades.push({
       direction: pos.direction, signalIndex: pos.signalIndex,
       entryIndex: pos.entryIndex, entryTime: pos.entryTime, entryPrice: pos.entryPrice,
       exitIndex: index, exitTime: bar.time, exitPrice,
-      quantity: pos.quantity, fees: pos.entryFee + exitFee, pnl, exitReason: reason,
+      quantity: pos.quantity, fees: pos.entryFee + exitFee, fundingCost: pos.fundingCost, pnl, exitReason: reason,
     });
     position = null;
   };
@@ -150,8 +162,10 @@ export function runBacktest(
       const stopDistance = Math.abs(entryPrice - pending.stopLoss);
       if (stopDistance > 0 && (pending.direction === 'long'
         ? pending.stopLoss < entryPrice : pending.stopLoss > entryPrice)) {
+        const weight = Math.min(1, Math.max(0, pending.weight ?? 1));
         const size = positionSize({
-          equity: cash, riskFraction, entryPrice, stopPrice: pending.stopLoss, maxNotionalFraction,
+          equity: cash, riskFraction: riskFraction * (weight > 0 ? weight : 1),
+          entryPrice, stopPrice: pending.stopLoss, maxNotionalFraction,
         });
         const entryFee = size.notional * feeRate;
         cash -= entryFee;
@@ -160,12 +174,23 @@ export function runBacktest(
           entryIndex: i, entryTime: bar.time, entryPrice,
           quantity: size.quantity, stop: pending.stopLoss,
           takeProfit: pending.takeProfit, atr: pending.atr,
-          entryFee, extreme: entryPrice, trailingActive: false,
+          entryFee, fundingCost: 0, extreme: entryPrice, trailingActive: false,
         };
       } else {
         skippedSignals++;
       }
       pending = null;
+    }
+
+    // Funding settles at its timestamp against positions opened before it.
+    while (fundingCursor < fundingSchedule.length && fundingSchedule[fundingCursor].time <= bar.time) {
+      const event = fundingSchedule[fundingCursor++];
+      if (position && position.entryTime < event.time) {
+        const sign = position.direction === 'long' ? 1 : -1;
+        const cost = sign * event.rate * position.quantity * bar.open;
+        position.fundingCost += cost;
+        cash -= cost;
+      }
     }
 
     if (position) {

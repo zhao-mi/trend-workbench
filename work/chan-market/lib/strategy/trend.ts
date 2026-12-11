@@ -1,5 +1,5 @@
 import type { Candle } from '../market-types.ts';
-import { atrSeries, emaSeries, priorDonchian } from './indicators.ts';
+import { adxSeries, atrSeries, emaSeries, priorDonchian, rollingPercentileRank } from './indicators.ts';
 import { assertFinitePositive, assertPeriod, closedCandles, type StrategySignal } from './types.ts';
 
 export interface TrendStrategyParams {
@@ -15,12 +15,21 @@ export interface TrendStrategyParams {
   minAtrPct?: number;
   maxAtrPct?: number;
   allowShort?: boolean;     // default true
+  /** Skip signals when ADX is below this (range-bound chop). Default 0 = off.
+   * Industry-common threshold is 20-25. */
+  minAdx?: number;
+  adxPeriod?: number;       // default 14
+  /** Skip signals when ATR% percentile rank (trailing window) is above this,
+   * i.e. volatility is historically extreme. Default 100 = off. */
+  maxVolatilityPercentile?: number;
+  volatilityWindow?: number; // default 250
 }
 
 export const TREND_DEFAULTS = Object.freeze({
   fastEmaPeriod: 20, slowEmaPeriod: 50, donchianPeriod: 20, atrPeriod: 14,
   atrStopMultiple: 2, targetRMultiple: 2, minAtrPct: 0, maxAtrPct: Infinity,
-  allowShort: true,
+  allowShort: true, minAdx: 0, adxPeriod: 14,
+  maxVolatilityPercentile: 100, volatilityWindow: 250,
 });
 
 /** Direction of the higher timeframe at time `asOf`, using only higher bars
@@ -61,6 +70,12 @@ export function generateTrendSignals(
   if (!(p.minAtrPct >= 0) || !(p.maxAtrPct >= p.minAtrPct)) {
     throw new RangeError('ATR pct band must satisfy 0 <= minAtrPct <= maxAtrPct');
   }
+  assertPeriod('adxPeriod', p.adxPeriod);
+  assertPeriod('volatilityWindow', p.volatilityWindow);
+  if (!(p.minAdx >= 0 && p.minAdx <= 100)) throw new RangeError('minAdx must be in [0, 100]');
+  if (!(p.maxVolatilityPercentile > 0 && p.maxVolatilityPercentile <= 100)) {
+    throw new RangeError('maxVolatilityPercentile must be in (0, 100]');
+  }
 
   const { bars, indexes } = closedCandles(candles);
   const closes = bars.map(c => c.close);
@@ -68,6 +83,10 @@ export function generateTrendSignals(
   const slow = emaSeries(closes, p.slowEmaPeriod);
   const atr = atrSeries(bars, p.atrPeriod);
   const channel = priorDonchian(bars, p.donchianPeriod);
+  const adx = p.minAdx > 0 ? adxSeries(bars, p.adxPeriod) : null;
+  const atrPctSeries = atr.map((a, i) => (a == null ? null : (a / bars[i].close) * 100));
+  const volPercentile = p.maxVolatilityPercentile < 100
+    ? rollingPercentileRank(atrPctSeries, p.volatilityWindow) : null;
   const signals: StrategySignal[] = [];
 
   for (let i = 0; i < bars.length; i++) {
@@ -77,6 +96,8 @@ export function generateTrendSignals(
     const close = bars[i].close;
     const atrPct = (a / close) * 100;
     if (atrPct < p.minAtrPct || atrPct > p.maxAtrPct) continue;
+    if (adx && (adx[i] == null || adx[i]! < p.minAdx)) continue;
+    if (volPercentile && (volPercentile[i] == null || volPercentile[i]! > p.maxVolatilityPercentile)) continue;
 
     let direction: 'long' | 'short' | null = null;
     if (f > s && close > upper) direction = 'long';
@@ -107,6 +128,8 @@ export function generateTrendSignals(
           : `close broke prior ${p.donchianPeriod}-bar low ${lower}`,
         `ATR ${a.toFixed(4)} (${atrPct.toFixed(2)}% of price)`,
         ...(higherCandles?.length ? ['higher timeframe EMA direction agrees'] : []),
+        ...(adx ? [`ADX ${adx[i]!.toFixed(1)} >= ${p.minAdx}`] : []),
+        ...(volPercentile ? [`volatility percentile ${volPercentile[i]!.toFixed(0)} <= ${p.maxVolatilityPercentile}`] : []),
       ],
     });
   }

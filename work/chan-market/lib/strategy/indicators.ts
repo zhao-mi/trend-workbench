@@ -93,3 +93,69 @@ export function priorVolumeMean(candles: readonly Candle[], period: number): (nu
   }
   return out;
 }
+
+/** Wilder ADX series (trend strength, directionless). Causal: value at i
+ * uses only bars up to i. First value needs roughly 2*period bars. */
+export function adxSeries(candles: readonly Candle[], period = 14): (number | null)[] {
+  assertPeriod('period', period);
+  const out: (number | null)[] = new Array(candles.length).fill(null);
+  if (candles.length <= period * 2) return out;
+  let trSum = 0, plusDmSum = 0, minusDmSum = 0;
+  const dx: (number | null)[] = new Array(candles.length).fill(null);
+  for (let i = 1; i < candles.length; i++) {
+    const up = candles[i].high - candles[i - 1].high;
+    const down = candles[i - 1].low - candles[i].low;
+    const plusDm = up > down && up > 0 ? up : 0;
+    const minusDm = down > up && down > 0 ? down : 0;
+    const tr = trueRange(candles[i], candles[i - 1].close);
+    if (i <= period) {
+      trSum += tr; plusDmSum += plusDm; minusDmSum += minusDm;
+      if (i < period) continue;
+    } else {
+      trSum = trSum - trSum / period + tr;
+      plusDmSum = plusDmSum - plusDmSum / period + plusDm;
+      minusDmSum = minusDmSum - minusDmSum / period + minusDm;
+    }
+    if (trSum <= 0) continue;
+    const plusDi = (plusDmSum / trSum) * 100;
+    const minusDi = (minusDmSum / trSum) * 100;
+    const denom = plusDi + minusDi;
+    dx[i] = denom > 0 ? (Math.abs(plusDi - minusDi) / denom) * 100 : 0;
+  }
+  let adx: number | null = null;
+  let seedSum = 0, seedCount = 0;
+  for (let i = 0; i < candles.length; i++) {
+    const value = dx[i];
+    if (value == null) continue;
+    if (adx === null) {
+      seedSum += value; seedCount++;
+      if (seedCount === period) { adx = seedSum / period; out[i] = adx; }
+    } else {
+      adx = (adx * (period - 1) + value) / period;
+      out[i] = adx;
+    }
+  }
+  return out;
+}
+
+/** Causal rolling percentile rank (0-100) of values[i] within the last
+ * `window` non-null values ending at i. Null until `window` values exist,
+ * so early bars never borrow a distribution from the future. */
+export function rollingPercentileRank(
+  values: readonly (number | null)[], window: number,
+): (number | null)[] {
+  assertPeriod('window', window);
+  const out: (number | null)[] = new Array(values.length).fill(null);
+  const history: number[] = [];
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i];
+    if (value == null || !Number.isFinite(value)) continue;
+    history.push(value);
+    if (history.length > window) history.shift();
+    if (history.length === window) {
+      const belowOrEqual = history.filter(v => v <= value).length;
+      out[i] = (belowOrEqual / window) * 100;
+    }
+  }
+  return out;
+}

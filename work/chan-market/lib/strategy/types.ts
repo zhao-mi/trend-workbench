@@ -13,6 +13,9 @@ export interface StrategySignal {
   stopLoss: number;
   takeProfit: number;
   atr: number;
+  /** Optional conviction weight in (0, 1]; ensemble signals use the vote
+   * share so position risk scales with agreement. Default 1. */
+  weight?: number;
   reasons: string[];
 }
 

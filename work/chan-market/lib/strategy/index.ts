@@ -6,3 +6,8 @@ export * from './scalp.ts';
 export * from './backtest.ts';
 export * from './validation.ts';
 export * from './paper.ts';
+export * from './ensemble.ts';
+export * from './perp.ts';
+export * from './regime.ts';
+export * from './portfolio.ts';
+export * from './okx-data.ts';

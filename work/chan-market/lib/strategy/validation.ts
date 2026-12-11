@@ -211,3 +211,158 @@ export function parameterSensitivity(
   }
   return rows;
 }
+
+import type { StrategySignal } from './types.ts';
+
+/** A named, fixed strategy configuration with precomputed causal signals.
+ * Signals must be generated from the full series (indicators are causal, so
+ * a signal at bar i never uses bars after i); windows only slice them. */
+export interface SignalConfig {
+  name: string;
+  signals: readonly StrategySignal[];
+}
+
+export interface NestedWalkForwardOptions {
+  outerTrainBars: number;
+  outerTestBars: number;
+  innerTrainBars: number;
+  innerTestBars: number;
+  backtest?: BacktestParams;
+}
+
+export interface ConfigFoldResult {
+  name: string;
+  outOfSample: MetricsSummary;
+}
+
+export interface NestedFold {
+  fold: number;
+  trainStart: number;
+  trainEnd: number;
+  testStart: number;
+  testEnd: number;
+  /** Config chosen by inner walk-forward on the outer training window only. */
+  chosenConfig: string;
+  innerScores: { name: string; meanOutOfSampleReturn: number; trades: number }[];
+  /** Every fixed config evaluated on the outer test window (ablation). */
+  configResults: ConfigFoldResult[];
+}
+
+export interface NestedWalkForwardReport {
+  folds: NestedFold[];
+  /** Outer-test performance of the inner-chosen config per fold. */
+  chosenOutOfSampleReturn: number;
+  chosenTrades: number;
+  /** Outer-test compounded return per fixed config (ablation comparison). */
+  configOutOfSample: { name: string; compoundedReturn: number; trades: number; winRate: number; worstFoldDrawdown: number }[];
+}
+
+export function evaluateSignalWindow(
+  candles: readonly Candle[],
+  signals: readonly StrategySignal[],
+  from: number,
+  to: number,
+  backtest: BacktestParams = {},
+): BacktestResult {
+  const windowSignals = signals
+    .filter(s => s.index >= from && s.index < to)
+    .map(s => ({ ...s, index: s.index - from }));
+  return runBacktest(candles.slice(from, to), windowSignals, backtest);
+}
+
+/** Nested walk-forward: the inner loop selects among configurations using
+ * only the outer training window; the outer test window is then evaluated
+ * once with the frozen choice. Fixed-config outer results are also returned
+ * for ablation, but selecting the final config from them is a research
+ * decision that must still face the untouched holdout. */
+export function nestedWalkForward(
+  candles: readonly Candle[],
+  configs: readonly SignalConfig[],
+  options: NestedWalkForwardOptions,
+): NestedWalkForwardReport {
+  assertCandles(candles);
+  if (configs.length === 0) throw new RangeError('configs must not be empty');
+  for (const key of ['outerTrainBars', 'outerTestBars', 'innerTrainBars', 'innerTestBars'] as const) {
+    assertPeriod(key, options[key]);
+  }
+  const backtest = options.backtest ?? {};
+  const folds: NestedFold[] = [];
+  for (let trainStart = 0, fold = 0;
+    trainStart + options.outerTrainBars + options.outerTestBars <= candles.length;
+    trainStart += options.outerTestBars, fold++) {
+    const trainEnd = trainStart + options.outerTrainBars;
+    const testEnd = trainEnd + options.outerTestBars;
+    // Inner walk-forward inside [trainStart, trainEnd).
+    const innerScores = configs.map(config => {
+      const returns: number[] = [];
+      let trades = 0;
+      for (let innerStart = trainStart;
+        innerStart + options.innerTrainBars + options.innerTestBars <= trainEnd;
+        innerStart += options.innerTestBars) {
+        const testFrom = innerStart + options.innerTrainBars;
+        const result = evaluateSignalWindow(
+          candles, config.signals, testFrom, testFrom + options.innerTestBars, backtest,
+        );
+        returns.push(result.totalReturn);
+        trades += result.tradeCount;
+      }
+      return {
+        name: config.name,
+        meanOutOfSampleReturn: returns.length
+          ? returns.reduce((a, b) => a + b, 0) / returns.length : -Infinity,
+        trades,
+      };
+    });
+    const chosen = [...innerScores].sort(
+      (a, b) => b.meanOutOfSampleReturn - a.meanOutOfSampleReturn,
+    )[0];
+    const configResults = configs.map(config => ({
+      name: config.name,
+      outOfSample: summarise(evaluateSignalWindow(
+        candles, config.signals, trainEnd, testEnd, backtest,
+      )),
+    }));
+    folds.push({
+      fold, trainStart, trainEnd, testStart: trainEnd, testEnd,
+      chosenConfig: chosen.name, innerScores, configResults,
+    });
+  }
+  const chosenResults = folds.map(f =>
+    f.configResults.find(r => r.name === f.chosenConfig)!.outOfSample);
+  return {
+    folds,
+    chosenOutOfSampleReturn: chosenResults.reduce(
+      (acc, m) => acc * (1 + m.totalReturn), 1) - 1,
+    chosenTrades: chosenResults.reduce((acc, m) => acc + m.tradeCount, 0),
+    configOutOfSample: configs.map(config => {
+      const rows = folds.map(f =>
+        f.configResults.find(r => r.name === config.name)!.outOfSample);
+      const trades = rows.reduce((acc, m) => acc + m.tradeCount, 0);
+      const wins = rows.reduce((acc, m) => acc + m.winRate * m.tradeCount, 0);
+      return {
+        name: config.name,
+        compoundedReturn: rows.reduce((acc, m) => acc * (1 + m.totalReturn), 1) - 1,
+        trades,
+        winRate: trades ? wins / trades : 0,
+        worstFoldDrawdown: rows.reduce((acc, m) => Math.max(acc, m.maxDrawdown), 0),
+      };
+    }),
+  };
+}
+
+/** Reserve the final `holdoutFraction` as a completely untouched holdout.
+ * Development (including all ablation decisions) uses only `development`;
+ * `holdoutStart` is evaluated exactly once at the end. */
+export function splitHoldout<T>(items: readonly T[], holdoutFraction = 0.15): {
+  development: T[]; holdout: T[]; holdoutStart: number;
+} {
+  if (!(holdoutFraction > 0 && holdoutFraction < 0.5)) {
+    throw new RangeError('holdoutFraction must be in (0, 0.5)');
+  }
+  const holdoutStart = Math.floor(items.length * (1 - holdoutFraction));
+  return {
+    development: items.slice(0, holdoutStart),
+    holdout: items.slice(holdoutStart),
+    holdoutStart,
+  };
+}
