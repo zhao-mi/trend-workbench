@@ -159,3 +159,60 @@ export function rollingPercentileRank(
   }
   return out;
 }
+
+/** Normalised EMA slope: percent change of the EMA over `lookback` bars,
+ * per bar. Positive = rising. Causal; null until EMA and lookback exist.
+ * Near-zero slope = flat EMA (trend exhaustion / range). */
+export function emaSlopeSeries(
+  values: readonly number[], period: number, lookback = 5,
+): (number | null)[] {
+  assertPeriod('period', period);
+  assertPeriod('lookback', lookback);
+  const ema = emaSeries(values, period);
+  return ema.map((value, i) => {
+    const previous = i >= lookback ? ema[i - lookback] : null;
+    if (value == null || previous == null || previous <= 0) return null;
+    return ((value / previous - 1) * 100) / lookback;
+  });
+}
+
+/** UTC session VWAP: cumulative typical-price VWAP resetting each UTC day.
+ * Causal within the day; the first bar of a day is its own VWAP. */
+export function sessionVwapSeries(candles: readonly Candle[]): (number | null)[] {
+  const out: (number | null)[] = new Array(candles.length).fill(null);
+  let day = -1, pv = 0, volume = 0;
+  for (let i = 0; i < candles.length; i++) {
+    const candleDay = Math.floor(candles[i].time / 86_400);
+    if (candleDay !== day) { day = candleDay; pv = 0; volume = 0; }
+    const typical = (candles[i].high + candles[i].low + candles[i].close) / 3;
+    pv += typical * candles[i].volume;
+    volume += candles[i].volume;
+    if (volume > 0) out[i] = pv / volume;
+  }
+  return out;
+}
+
+/** Mean volume of the same UTC time-of-day slot over the previous `days`
+ * occurrences (strictly before bar i). Crypto volume has a strong intraday
+ * seasonal pattern; comparing 03:00 UTC volume with the trailing mean
+ * mostly measures the clock, not participation. Null until at least
+ * `minDays` prior occurrences exist. */
+export function sameTimeVolumeMean(
+  candles: readonly Candle[], days = 14, minDays = 5,
+): (number | null)[] {
+  assertPeriod('days', days);
+  assertPeriod('minDays', minDays);
+  const out: (number | null)[] = new Array(candles.length).fill(null);
+  const bySlot = new Map<number, number[]>();
+  for (let i = 0; i < candles.length; i++) {
+    const slot = candles[i].time % 86_400;
+    const history = bySlot.get(slot) ?? [];
+    if (history.length >= minDays) {
+      const window = history.slice(-days);
+      out[i] = window.reduce((s, v) => s + v, 0) / window.length;
+    }
+    history.push(candles[i].volume);
+    bySlot.set(slot, history);
+  }
+  return out;
+}

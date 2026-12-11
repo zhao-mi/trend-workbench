@@ -1,5 +1,7 @@
 import type { Candle } from '../market-types.ts';
-import { adxSeries, atrSeries, emaSeries, priorDonchian, rollingPercentileRank } from './indicators.ts';
+import {
+  adxSeries, atrSeries, emaSeries, emaSlopeSeries, priorDonchian, rollingPercentileRank,
+} from './indicators.ts';
 import { assertFinitePositive, assertPeriod, closedCandles, type StrategySignal } from './types.ts';
 
 export interface TrendStrategyParams {
@@ -23,6 +25,18 @@ export interface TrendStrategyParams {
    * i.e. volatility is historically extreme. Default 100 = off. */
   maxVolatilityPercentile?: number;
   volatilityWindow?: number; // default 250
+  /** Require fast EMA slope to agree with direction and slow EMA slope to
+   * not be flat/opposing. Default false (legacy behaviour). */
+  requireEmaSlopeAlignment?: boolean;
+  emaSlopeLookback?: number; // default 5 bars
+  /** Minimum |fast EMA slope| in %/bar when alignment is required. Default 0. */
+  minFastEmaSlopePct?: number;
+  /** Slow EMA slope within ±this %/bar counts as flat and is rejected when
+   * alignment is required. Default 0. */
+  flatSlowEmaSlopePct?: number;
+  /** Minimum breakout distance beyond the Donchian channel, in ATRs.
+   * Filters marginal pokes through the channel. Default 0. */
+  minBreakoutAtr?: number;
 }
 
 export const TREND_DEFAULTS = Object.freeze({
@@ -30,6 +44,8 @@ export const TREND_DEFAULTS = Object.freeze({
   atrStopMultiple: 2, targetRMultiple: 2, minAtrPct: 0, maxAtrPct: Infinity,
   allowShort: true, minAdx: 0, adxPeriod: 14,
   maxVolatilityPercentile: 100, volatilityWindow: 250,
+  requireEmaSlopeAlignment: false, emaSlopeLookback: 5,
+  minFastEmaSlopePct: 0, flatSlowEmaSlopePct: 0, minBreakoutAtr: 0,
 });
 
 /** Direction of the higher timeframe at time `asOf`, using only higher bars
@@ -76,6 +92,10 @@ export function generateTrendSignals(
   if (!(p.maxVolatilityPercentile > 0 && p.maxVolatilityPercentile <= 100)) {
     throw new RangeError('maxVolatilityPercentile must be in (0, 100]');
   }
+  assertPeriod('emaSlopeLookback', p.emaSlopeLookback);
+  if (!(p.minFastEmaSlopePct >= 0)) throw new RangeError('minFastEmaSlopePct must be >= 0');
+  if (!(p.flatSlowEmaSlopePct >= 0)) throw new RangeError('flatSlowEmaSlopePct must be >= 0');
+  if (!(p.minBreakoutAtr >= 0)) throw new RangeError('minBreakoutAtr must be >= 0');
 
   const { bars, indexes } = closedCandles(candles);
   const closes = bars.map(c => c.close);
@@ -84,6 +104,10 @@ export function generateTrendSignals(
   const atr = atrSeries(bars, p.atrPeriod);
   const channel = priorDonchian(bars, p.donchianPeriod);
   const adx = p.minAdx > 0 ? adxSeries(bars, p.adxPeriod) : null;
+  const fastSlope = p.requireEmaSlopeAlignment
+    ? emaSlopeSeries(closes, p.fastEmaPeriod, p.emaSlopeLookback) : null;
+  const slowSlope = p.requireEmaSlopeAlignment
+    ? emaSlopeSeries(closes, p.slowEmaPeriod, p.emaSlopeLookback) : null;
   const atrPctSeries = atr.map((a, i) => (a == null ? null : (a / bars[i].close) * 100));
   const volPercentile = p.maxVolatilityPercentile < 100
     ? rollingPercentileRank(atrPctSeries, p.volatilityWindow) : null;
@@ -100,9 +124,16 @@ export function generateTrendSignals(
     if (volPercentile && (volPercentile[i] == null || volPercentile[i]! > p.maxVolatilityPercentile)) continue;
 
     let direction: 'long' | 'short' | null = null;
-    if (f > s && close > upper) direction = 'long';
-    else if (p.allowShort && f < s && close < lower) direction = 'short';
+    if (f > s && close > upper + p.minBreakoutAtr * a) direction = 'long';
+    else if (p.allowShort && f < s && close < lower - p.minBreakoutAtr * a) direction = 'short';
     if (!direction) continue;
+    if (fastSlope && slowSlope) {
+      const fs = fastSlope[i], ss = slowSlope[i];
+      if (fs == null || ss == null) continue;
+      const sign = direction === 'long' ? 1 : -1;
+      if (sign * fs < p.minFastEmaSlopePct || sign * fs <= 0) continue;
+      if (sign * ss <= p.flatSlowEmaSlopePct) continue;
+    }
 
     if (higherCandles && higherCandles.length > 0) {
       const higher = higherDirection(higherCandles, p.fastEmaPeriod, p.slowEmaPeriod, bars[i].time);
@@ -130,6 +161,8 @@ export function generateTrendSignals(
         ...(higherCandles?.length ? ['higher timeframe EMA direction agrees'] : []),
         ...(adx ? [`ADX ${adx[i]!.toFixed(1)} >= ${p.minAdx}`] : []),
         ...(volPercentile ? [`volatility percentile ${volPercentile[i]!.toFixed(0)} <= ${p.maxVolatilityPercentile}`] : []),
+        ...(fastSlope ? [`EMA slope fast ${fastSlope[i]!.toFixed(3)}%/bar slow ${slowSlope![i]!.toFixed(3)}%/bar`] : []),
+        ...(p.minBreakoutAtr > 0 ? [`breakout >= ${p.minBreakoutAtr} ATR beyond channel`] : []),
       ],
     });
   }

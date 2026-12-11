@@ -166,3 +166,28 @@ export function mergeFundingPoints(
   for (const point of primary) byTime.set(point.time, point);
   return [...byTime.values()].sort((a, b) => a.time - b.time);
 }
+
+/** OKX rubik taker-volume history: aggressive buy share per bar.
+ * Coverage is short (5m period returns roughly the last 2 days), so this
+ * can only support a small-sample ablation, never a long backtest.
+ * Rows are [ts, sellVol, buyVol] in base currency. */
+export async function fetchOkxTakerBuyShare(
+  symbol: string,
+  period = '5m',
+  fetchImpl: FetchLike = fetch as FetchLike,
+): Promise<{ time: number; buyShare: number }[]> {
+  const base = symbol.replace(/USDT$/, '');
+  const url = `https://www.okx.com/api/v5/rubik/stat/taker-volume?ccy=${base}&instType=SPOT&period=${period}`;
+  const response = await fetchImpl(url);
+  if (!response.ok) throw new Error(`OKX taker-volume ${base}: HTTP ${response.status}`);
+  const payload = await response.json() as { code: string; data?: string[][] };
+  if (payload.code !== '0') throw new Error(`OKX taker-volume ${base}: code ${payload.code}`);
+  return (payload.data ?? []).map(row => {
+    const sell = Number(row[1]), buy = Number(row[2]);
+    return {
+      time: Math.floor(Number(row[0]) / 1000),
+      buyShare: buy + sell > 0 ? buy / (buy + sell) : 0.5,
+    };
+  }).filter(point => Number.isFinite(point.buyShare))
+    .sort((a, b) => a.time - b.time);
+}

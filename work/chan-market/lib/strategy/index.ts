@@ -11,3 +11,6 @@ export * from './perp.ts';
 export * from './regime.ts';
 export * from './portfolio.ts';
 export * from './okx-data.ts';
+export * from './portfolio-risk.ts';
+export * from './portfolio-backtest.ts';
+export * from './attribution.ts';

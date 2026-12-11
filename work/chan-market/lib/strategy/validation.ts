@@ -10,13 +10,116 @@ export interface MetricsSummary {
   winRate: number;
   profitFactor: number;
   tradeCount: number;
+  /** Mean net PnL per trade, as a fraction of initial equity. */
+  expectancy: number;
+  sortino: number;
+  /** Annualised return / max drawdown (0 when drawdown is 0). */
+  calmar: number;
+  /** Probabilistic Sharpe ratio vs 0: P(true Sharpe > 0) in [0, 1]. */
+  psr: number;
 }
 
-export function summarise(result: BacktestResult): MetricsSummary {
+function equityReturns(result: BacktestResult): number[] {
+  const returns: number[] = [];
+  for (let i = 1; i < result.equityCurve.length; i++) {
+    const previous = result.equityCurve[i - 1].equity;
+    if (previous > 0) returns.push(result.equityCurve[i].equity / previous - 1);
+  }
+  return returns;
+}
+
+function normalCdf(x: number): number {
+  const t = 1 / (1 + 0.2316419 * Math.abs(x));
+  const poly = t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 +
+    t * (-1.821255978 + t * 1.330274429))));
+  const cdf = 1 - Math.exp(-x * x / 2) / Math.sqrt(2 * Math.PI) * poly;
+  return x >= 0 ? cdf : 1 - cdf;
+}
+
+/** Probabilistic Sharpe ratio (Bailey & Lopez de Prado): probability the
+ * true Sharpe exceeds the benchmark given sample length, skew and kurtosis
+ * of per-period returns. Uses the non-annualised Sharpe internally. */
+export function probabilisticSharpeRatio(
+  returns: readonly number[], benchmarkSharpePerPeriod = 0,
+): number {
+  const n = returns.length;
+  if (n < 3) return 0.5;
+  const mean = returns.reduce((a, b) => a + b, 0) / n;
+  const variance = returns.reduce((a, b) => a + (b - mean) ** 2, 0) / (n - 1);
+  const std = Math.sqrt(variance);
+  if (std <= 0) return mean > 0 ? 1 : 0.5;
+  const sharpe = mean / std;
+  const skew = returns.reduce((a, b) => a + ((b - mean) / std) ** 3, 0) / n;
+  const kurtosis = returns.reduce((a, b) => a + ((b - mean) / std) ** 4, 0) / n;
+  const denominator = Math.sqrt(
+    Math.max(1e-12, 1 - skew * sharpe + ((kurtosis - 1) / 4) * sharpe ** 2));
+  return normalCdf(((sharpe - benchmarkSharpePerPeriod) * Math.sqrt(n - 1)) / denominator);
+}
+
+export function summarise(result: BacktestResult, periodsPerYear = 365 * 6): MetricsSummary {
+  const returns = equityReturns(result);
+  const mean = returns.length ? returns.reduce((a, b) => a + b, 0) / returns.length : 0;
+  const downside = returns.filter(r => r < 0);
+  const downsideDeviation = downside.length
+    ? Math.sqrt(downside.reduce((a, r) => a + r ** 2, 0) / returns.length) : 0;
+  const years = returns.length / periodsPerYear;
+  const annualisedReturn = years > 0
+    ? (1 + result.totalReturn) ** (1 / years) - 1 : 0;
   return {
     totalReturn: result.totalReturn, maxDrawdown: result.maxDrawdown,
     sharpe: result.sharpe, winRate: result.winRate,
     profitFactor: result.profitFactor, tradeCount: result.tradeCount,
+    expectancy: result.tradeCount
+      ? result.trades.reduce((sum, t) => sum + t.pnl, 0) /
+        result.tradeCount / result.initialEquity : 0,
+    sortino: downsideDeviation > 0
+      ? (mean / downsideDeviation) * Math.sqrt(periodsPerYear) : 0,
+    calmar: result.maxDrawdown > 0 ? annualisedReturn / result.maxDrawdown : 0,
+    psr: probabilisticSharpeRatio(returns),
+  };
+}
+
+/** Probability of backtest overfitting (CSCV, simplified): given per-fold
+ * returns for each candidate config (rows = folds, columns = configs),
+ * split folds into halves in every combination, pick the best config on
+ * the training half, and measure how often it ranks in the bottom half
+ * out of sample. PBO near 0.5 = selection is a coin flip; near 0 = the
+ * winner generalises. Combinations are capped for tractability. */
+export function probabilityOfBacktestOverfitting(
+  foldReturns: readonly (readonly number[])[],
+): { pbo: number; combinations: number } {
+  const folds = foldReturns.length;
+  const configs = foldReturns[0]?.length ?? 0;
+  if (folds < 4 || configs < 2 || foldReturns.some(row => row.length !== configs)) {
+    return { pbo: 0.5, combinations: 0 };
+  }
+  const half = Math.floor(folds / 2);
+  const indices = Array.from({ length: folds }, (_, i) => i);
+  const combinations: number[][] = [];
+  const choose = (start: number, picked: number[]) => {
+    if (combinations.length >= 500) return;
+    if (picked.length === half) { combinations.push([...picked]); return; }
+    for (let i = start; i < folds; i++) {
+      picked.push(indices[i]); choose(i + 1, picked); picked.pop();
+    }
+  };
+  choose(0, []);
+  let overfit = 0;
+  for (const trainFolds of combinations) {
+    const trainSet = new Set(trainFolds);
+    const testFolds = indices.filter(i => !trainSet.has(i));
+    const trainScore = Array.from({ length: configs }, (_, c) =>
+      trainFolds.reduce((s, f) => s + foldReturns[f][c], 0));
+    const best = trainScore.indexOf(Math.max(...trainScore));
+    const testScore = Array.from({ length: configs }, (_, c) =>
+      testFolds.reduce((s, f) => s + foldReturns[f][c], 0));
+    const rank = testScore.filter(score => score < testScore[best]).length;
+    // Relative rank in (0, 1); bottom half out of sample = overfit selection.
+    if (rank / (configs - 1) < 0.5) overfit++;
+  }
+  return {
+    pbo: combinations.length ? overfit / combinations.length : 0.5,
+    combinations: combinations.length,
   };
 }
 

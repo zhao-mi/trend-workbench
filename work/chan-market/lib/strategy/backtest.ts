@@ -25,6 +25,12 @@ export interface BacktestParams {
    * e.g. 0.0001 = 0.01%). Longs pay when rate > 0, shorts receive; the
    * sign flips for negative rates. Omit for spot backtests. */
   fundingRates?: readonly { time: number; rate: number }[];
+  /** Ignore the signal take-profit (trailing-stop-only exit mode). */
+  ignoreTakeProfit?: boolean;
+  /** Fraction of the position closed at the take-profit; the remainder
+   * runs with the trailing stop (requires trailingStopAtrMultiple).
+   * 0 disables. Default 0. */
+  partialTakeProfitFraction?: number;
 }
 
 export type ExitReason = 'stop' | 'take-profit' | 'trailing-stop' | 'time' | 'end-of-data';
@@ -45,6 +51,8 @@ export interface BacktestTrade {
   /** Net PnL after entry/exit fees and funding. */
   pnl: number;
   exitReason: ExitReason;
+  /** PnL realised by a partial take-profit before final exit, if any. */
+  partialPnl?: number;
 }
 
 export interface BacktestResult {
@@ -79,6 +87,9 @@ interface Position {
   fundingCost: number;
   extreme: number;
   trailingActive: boolean;
+  partialDone: boolean;
+  partialPnl: number;
+  partialFees: number;
 }
 
 /** Event-driven backtest with no lookahead:
@@ -101,6 +112,14 @@ export function runBacktest(
   const riskFraction = params.riskFraction ?? 0.01;
   const maxNotionalFraction = params.maxNotionalFraction ?? 1;
   const trailingMultiple = params.trailingStopAtrMultiple ?? null;
+  const ignoreTakeProfit = params.ignoreTakeProfit ?? false;
+  const partialFraction = params.partialTakeProfitFraction ?? 0;
+  if (!(partialFraction >= 0 && partialFraction < 1)) {
+    throw new RangeError('partialTakeProfitFraction must be in [0, 1)');
+  }
+  if (partialFraction > 0 && trailingMultiple === null) {
+    throw new RangeError('partial take-profit requires trailingStopAtrMultiple for the remainder');
+  }
   const maxHoldingBars = params.maxHoldingBars ?? null;
   const periodsPerYear = params.periodsPerYear ?? 365;
   assertFinitePositive('initialEquity', initialEquity);
@@ -141,13 +160,14 @@ export function runBacktest(
     const sign = pos.direction === 'long' ? 1 : -1;
     const exitPrice = rawPrice * (1 - sign * slippageRate);
     const exitFee = Math.abs(pos.quantity * exitPrice) * feeRate;
-    const pnl = sign * (exitPrice - pos.entryPrice) * pos.quantity - pos.entryFee - exitFee - pos.fundingCost;
+    const pnl = sign * (exitPrice - pos.entryPrice) * pos.quantity - pos.entryFee - exitFee - pos.fundingCost + pos.partialPnl;
     cash += sign * (exitPrice - pos.entryPrice) * pos.quantity - exitFee;
     trades.push({
       direction: pos.direction, signalIndex: pos.signalIndex,
       entryIndex: pos.entryIndex, entryTime: pos.entryTime, entryPrice: pos.entryPrice,
       exitIndex: index, exitTime: bar.time, exitPrice,
-      quantity: pos.quantity, fees: pos.entryFee + exitFee, fundingCost: pos.fundingCost, pnl, exitReason: reason,
+      quantity: pos.quantity, fees: pos.entryFee + exitFee + pos.partialFees, fundingCost: pos.fundingCost, pnl, exitReason: reason,
+      ...(pos.partialDone ? { partialPnl: pos.partialPnl } : {}),
     });
     position = null;
   };
@@ -175,6 +195,7 @@ export function runBacktest(
           quantity: size.quantity, stop: pending.stopLoss,
           takeProfit: pending.takeProfit, atr: pending.atr,
           entryFee, fundingCost: 0, extreme: entryPrice, trailingActive: false,
+          partialDone: false, partialPnl: 0, partialFees: 0,
         };
       } else {
         skippedSignals++;
@@ -202,7 +223,22 @@ export function runBacktest(
         // Gap through the stop fills at the open, never at the stop price.
         const raw = sign === 1 ? Math.min(bar.open, pos.stop) : Math.max(bar.open, pos.stop);
         closePosition(bar, i, raw, pos.trailingActive ? 'trailing-stop' : 'stop');
-      } else if (targetHit) {
+      } else if (targetHit && !ignoreTakeProfit && partialFraction > 0 && !pos.partialDone) {
+        const raw = sign === 1 ? Math.max(bar.open, pos.takeProfit) : Math.min(bar.open, pos.takeProfit);
+        const exitPrice = raw * (1 - sign * slippageRate);
+        const closedQty = pos.quantity * partialFraction;
+        const partialFee = Math.abs(closedQty * exitPrice) * feeRate;
+        const partialPnl = sign * (exitPrice - pos.entryPrice) * closedQty - partialFee;
+        cash += sign * (exitPrice - pos.entryPrice) * closedQty - partialFee;
+        pos.partialPnl += partialPnl;
+        pos.partialFees += partialFee;
+        pos.quantity -= closedQty;
+        pos.partialDone = true;
+        // Remainder runs on the trailing stop from the next bar; move the
+        // fixed stop to entry so the runner cannot turn into a full loss.
+        pos.stop = sign === 1 ? Math.max(pos.stop, pos.entryPrice) : Math.min(pos.stop, pos.entryPrice);
+        pos.extreme = sign === 1 ? Math.max(pos.extreme, bar.high) : Math.min(pos.extreme, bar.low);
+      } else if (targetHit && !ignoreTakeProfit && partialFraction === 0) {
         const raw = sign === 1 ? Math.max(bar.open, pos.takeProfit) : Math.min(bar.open, pos.takeProfit);
         closePosition(bar, i, raw, 'take-profit');
       } else if (maxHoldingBars !== null && i - pos.entryIndex + 1 >= maxHoldingBars) {
