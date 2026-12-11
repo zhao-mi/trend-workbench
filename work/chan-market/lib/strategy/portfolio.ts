@@ -84,3 +84,62 @@ export function combineEquityCurves(
   }
   return out;
 }
+
+/** Pearson correlation of per-bar returns of two equity curves aligned by
+ * timestamp. Returns null when fewer than 3 overlapping return points or
+ * either series has zero variance. Used to judge whether a new strategy
+ * actually diversifies the existing one or is the same bet in disguise. */
+export function equityReturnCorrelation(
+  a: readonly { time: number; equity: number }[],
+  b: readonly { time: number; equity: number }[],
+): number | null {
+  const bByTime = new Map(b.map(point => [point.time, point.equity]));
+  const pairs: [number, number][] = [];
+  let previousA: number | null = null, previousB: number | null = null;
+  for (const point of a) {
+    const equityB = bByTime.get(point.time);
+    if (equityB === undefined) continue;
+    if (previousA !== null && previousB !== null && previousA > 0 && previousB > 0) {
+      pairs.push([point.equity / previousA - 1, equityB / previousB - 1]);
+    }
+    previousA = point.equity; previousB = equityB;
+  }
+  if (pairs.length < 3) return null;
+  const meanA = pairs.reduce((s, pair) => s + pair[0], 0) / pairs.length;
+  const meanB = pairs.reduce((s, pair) => s + pair[1], 0) / pairs.length;
+  let covariance = 0, varianceA = 0, varianceB = 0;
+  for (const [ra, rb] of pairs) {
+    covariance += (ra - meanA) * (rb - meanB);
+    varianceA += (ra - meanA) ** 2;
+    varianceB += (rb - meanB) ** 2;
+  }
+  if (varianceA <= 0 || varianceB <= 0) return null;
+  return covariance / Math.sqrt(varianceA * varianceB);
+}
+
+/** Weighted blend of equity curves (weights need not sum to 1; they are
+ * normalised). Curves are aligned on the first curve's timestamps present
+ * in every curve. */
+export function blendEquityCurves(
+  curves: readonly (readonly { time: number; equity: number }[])[],
+  weights: readonly number[],
+): { time: number; equity: number }[] {
+  if (curves.length === 0 || curves.length !== weights.length) {
+    throw new RangeError('curves and weights must be non-empty and equal length');
+  }
+  const totalWeight = weights.reduce((s, w) => s + w, 0);
+  if (!(totalWeight > 0)) throw new RangeError('weights must sum to > 0');
+  const lookups = curves.map(curve => new Map(curve.map(p => [p.time, p.equity])));
+  const initials = curves.map(curve => curve[0]?.equity || 1);
+  const out: { time: number; equity: number }[] = [];
+  for (const point of curves[0]) {
+    let equity = 0, complete = true;
+    for (let i = 0; i < curves.length; i++) {
+      const value = lookups[i].get(point.time);
+      if (value === undefined) { complete = false; break; }
+      equity += (weights[i] / totalWeight) * (value / initials[i]);
+    }
+    if (complete) out.push({ time: point.time, equity });
+  }
+  return out;
+}

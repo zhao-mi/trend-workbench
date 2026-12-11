@@ -1,5 +1,8 @@
 import type { Candle } from '../market-types.ts';
-import { atrSeries, priorDonchian, priorVolumeMean, vwapSeries } from './indicators.ts';
+import {
+  atrSeries, priorDonchian, priorVolumeMean, sameTimeVolumeMean,
+  sessionVwapSeries, vwapSeries,
+} from './indicators.ts';
 import { assertFinitePositive, assertPeriod, closedCandles, type StrategySignal } from './types.ts';
 
 export interface ScalpSignalParams {
@@ -17,12 +20,22 @@ export interface ScalpSignalParams {
   atrStopMultiple?: number;   // default 1.5
   targetRMultiple?: number;   // default 1.5
   allowShort?: boolean;       // default true
+  /** Ablation toggles. Defaults preserve legacy behaviour (both on). */
+  requireVwap?: boolean;      // default true
+  requireVolume?: boolean;    // default true
+  /** Rolling window VWAP vs UTC session VWAP. Default 'rolling'. */
+  vwapMode?: 'rolling' | 'session';
+  /** Volume baseline: trailing mean vs same UTC time-of-day mean. */
+  volumeBaseline?: 'prior' | 'same-time'; // default 'prior'
+  volumeBaselineDays?: number; // default 14 (same-time only)
 }
 
 export const SCALP_DEFAULTS = Object.freeze({
   breakoutPeriod: 20, vwapWindow: 30, volumePeriod: 20, volumeMultiple: 1.5,
   minVwapDeviationPct: 0, buyShareThreshold: 0.55,
   atrPeriod: 14, atrStopMultiple: 1.5, targetRMultiple: 1.5, allowShort: true,
+  requireVwap: true, requireVolume: true, vwapMode: 'rolling' as const,
+  volumeBaseline: 'prior' as const, volumeBaselineDays: 14,
 });
 
 /** Short-horizon breakout signals for 1-5 minute bars.
@@ -55,28 +68,33 @@ export function generateScalpSignals(
 
   const { bars, indexes } = closedCandles(candles);
   const channel = priorDonchian(bars, p.breakoutPeriod);
-  const vwap = vwapSeries(bars, p.vwapWindow);
-  const volumeMean = priorVolumeMean(bars, p.volumePeriod);
+  const vwap = p.vwapMode === 'session' ? sessionVwapSeries(bars) : vwapSeries(bars, p.vwapWindow);
+  const volumeMean = p.volumeBaseline === 'same-time'
+    ? sameTimeVolumeMean(bars, p.volumeBaselineDays)
+    : priorVolumeMean(bars, p.volumePeriod);
   const atr = atrSeries(bars, p.atrPeriod);
   const signals: StrategySignal[] = [];
 
   for (let i = 0; i < bars.length; i++) {
     const upper = channel.high[i], lower = channel.low[i];
     const vw = vwap[i], meanVolume = volumeMean[i], a = atr[i];
-    if (upper == null || lower == null || vw == null || vw <= 0 ||
-      meanVolume == null || meanVolume <= 0 || a == null || a <= 0) continue;
+    if (upper == null || lower == null || a == null || a <= 0) continue;
+    if (p.requireVwap && (vw == null || vw <= 0)) continue;
+    if (p.requireVolume && (meanVolume == null || meanVolume <= 0)) continue;
     const bar = bars[i];
-    if (bar.volume < meanVolume * p.volumeMultiple) continue;
-    const deviationPct = ((bar.close - vw) / vw) * 100;
+    if (p.requireVolume && bar.volume < meanVolume! * p.volumeMultiple) continue;
+    const deviationPct = vw != null && vw > 0 ? ((bar.close - vw) / vw) * 100 : 0;
     const share = takerBuyShare ? takerBuyShare[indexes[i]] : null;
     if (share != null && !(share >= 0 && share <= 1)) {
       throw new RangeError(`takerBuyShare[${indexes[i]}] must be in [0, 1] or null`);
     }
 
     let direction: 'long' | 'short' | null = null;
-    if (bar.close > upper && deviationPct >= p.minVwapDeviationPct &&
+    const vwapOkLong = !p.requireVwap || deviationPct >= p.minVwapDeviationPct;
+    const vwapOkShort = !p.requireVwap || deviationPct <= -p.minVwapDeviationPct;
+    if (bar.close > upper && vwapOkLong &&
       (share == null || share >= p.buyShareThreshold)) direction = 'long';
-    else if (p.allowShort && bar.close < lower && deviationPct <= -p.minVwapDeviationPct &&
+    else if (p.allowShort && bar.close < lower && vwapOkShort &&
       (share == null || share <= 1 - p.buyShareThreshold)) direction = 'short';
     if (!direction) continue;
 
@@ -94,8 +112,8 @@ export function generateScalpSignals(
         direction === 'long'
           ? `close broke prior ${p.breakoutPeriod}-bar high ${upper}`
           : `close broke prior ${p.breakoutPeriod}-bar low ${lower}`,
-        `VWAP deviation ${deviationPct.toFixed(3)}%`,
-        `volume ${(bar.volume / meanVolume).toFixed(2)}x prior mean`,
+        `VWAP(${p.vwapMode}) deviation ${deviationPct.toFixed(3)}%`,
+        ...(meanVolume ? [`volume ${(bar.volume / meanVolume).toFixed(2)}x ${p.volumeBaseline} mean`] : []),
         ...(share != null ? [`taker-buy share ${(share * 100).toFixed(1)}%`] : []),
       ],
     });
